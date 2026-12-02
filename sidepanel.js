@@ -1,0 +1,774 @@
+const DEFAULT_CONFIG = {
+  baseUrl: "https://api.openai.com/v1",
+  apiKey: "",
+  model: "gpt-4o-mini",
+  visionModel: "",
+  temperature: 0.2
+};
+
+const state = {
+  mode: "solve",
+  imageDataUrl: "",
+  currentResult: null,
+  currentQuestion: "",
+  history: [],
+  quizFrameId: null,
+  quizQuestions: []
+};
+
+const elements = {
+  tabs: [...document.querySelectorAll(".tab")],
+  views: [...document.querySelectorAll(".view")],
+  modeButtons: [...document.querySelectorAll(".mode-button")],
+  openSettingsButton: document.querySelector("#openSettingsButton"),
+  pageScanBadge: document.querySelector("#pageScanBadge"),
+  pageScanSummary: document.querySelector("#pageScanSummary"),
+  scanPageButton: document.querySelector("#scanPageButton"),
+  autoAnswerButton: document.querySelector("#autoAnswerButton"),
+  autoSubmitCheckbox: document.querySelector("#autoSubmitCheckbox"),
+  autoAnswerStatus: document.querySelector("#autoAnswerStatus"),
+  questionInput: document.querySelector("#questionInput"),
+  charCount: document.querySelector("#charCount"),
+  selectionButton: document.querySelector("#selectionButton"),
+  clearQuestionButton: document.querySelector("#clearQuestionButton"),
+  imageInput: document.querySelector("#imageInput"),
+  imagePreview: document.querySelector("#imagePreview"),
+  previewImage: document.querySelector("#previewImage"),
+  removeImageButton: document.querySelector("#removeImageButton"),
+  askButton: document.querySelector("#askButton"),
+  statusMessage: document.querySelector("#statusMessage"),
+  answerCard: document.querySelector("#answerCard"),
+  answerModel: document.querySelector("#answerModel"),
+  answerTime: document.querySelector("#answerTime"),
+  answerContent: document.querySelector("#answerContent"),
+  copyAnswerButton: document.querySelector("#copyAnswerButton"),
+  saveAnswerButton: document.querySelector("#saveAnswerButton"),
+  connectionLabel: document.querySelector("#connectionLabel"),
+  historyList: document.querySelector("#historyList"),
+  emptyHistory: document.querySelector("#emptyHistory"),
+  clearHistoryButton: document.querySelector("#clearHistoryButton"),
+  settingsForm: document.querySelector("#settingsForm"),
+  baseUrlInput: document.querySelector("#baseUrlInput"),
+  apiKeyInput: document.querySelector("#apiKeyInput"),
+  toggleKeyButton: document.querySelector("#toggleKeyButton"),
+  modelInput: document.querySelector("#modelInput"),
+  visionModelInput: document.querySelector("#visionModelInput"),
+  temperatureInput: document.querySelector("#temperatureInput"),
+  temperatureOutput: document.querySelector("#temperatureOutput"),
+  saveSettingsButton: document.querySelector("#saveSettingsButton"),
+  testApiButton: document.querySelector("#testApiButton"),
+  settingsStatus: document.querySelector("#settingsStatus")
+};
+
+initialize();
+
+async function initialize() {
+  bindEvents();
+  const [{ config = DEFAULT_CONFIG, history = [] }] = await Promise.all([
+    chrome.storage.local.get(["config", "history"])
+  ]);
+  state.history = history;
+  populateSettings(config);
+  updateConnectionLabel(config);
+  renderHistory();
+  refreshQuizPageStatus();
+}
+
+function bindEvents() {
+  elements.tabs.forEach((button) => {
+    button.addEventListener("click", () => activateView(button.dataset.view));
+  });
+
+  elements.openSettingsButton.addEventListener("click", () => activateView("settingsView"));
+
+  elements.modeButtons.forEach((button) => {
+    button.addEventListener("click", () => {
+      state.mode = button.dataset.mode;
+      elements.modeButtons.forEach((item) => item.classList.toggle("active", item === button));
+    });
+  });
+
+  elements.questionInput.addEventListener("input", () => {
+    elements.charCount.textContent = `${elements.questionInput.value.length} 字`;
+  });
+
+  elements.selectionButton.addEventListener("click", captureSelectedText);
+  elements.scanPageButton.addEventListener("click", () => scanQuizPage({ announce: true }));
+  elements.autoAnswerButton.addEventListener("click", autoAnswerQuiz);
+  elements.clearQuestionButton.addEventListener("click", clearQuestion);
+  elements.imageInput.addEventListener("change", handleImage);
+  elements.removeImageButton.addEventListener("click", clearImage);
+  elements.askButton.addEventListener("click", askQuestion);
+  elements.copyAnswerButton.addEventListener("click", copyCurrentAnswer);
+  elements.saveAnswerButton.addEventListener("click", saveCurrentAnswer);
+  elements.clearHistoryButton.addEventListener("click", clearHistory);
+  elements.settingsForm.addEventListener("submit", saveSettings);
+  elements.testApiButton.addEventListener("click", testAPI);
+  elements.toggleKeyButton.addEventListener("click", toggleKeyVisibility);
+  elements.temperatureInput.addEventListener("input", () => {
+    elements.temperatureOutput.textContent = elements.temperatureInput.value;
+  });
+  window.addEventListener("focus", refreshQuizPageStatus);
+  chrome.tabs.onActivated.addListener(refreshQuizPageStatus);
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+    if (changeInfo.url || changeInfo.status === "complete") refreshQuizPageStatus();
+  });
+}
+
+function activateView(viewId) {
+  elements.views.forEach((view) => view.classList.toggle("active", view.id === viewId));
+  elements.tabs.forEach((tab) => tab.classList.toggle("active", tab.dataset.view === viewId));
+}
+
+async function getActiveTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab;
+}
+
+function isSupportedQuizTab(tab) {
+  if (!tab?.url) return false;
+  try {
+    const url = new URL(tab.url);
+    return /(^|\.)yuketang\.cn$/i.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+async function refreshQuizPageStatus() {
+  const tab = await getActiveTab();
+  if (!isSupportedQuizTab(tab)) {
+    state.quizFrameId = null;
+    state.quizQuestions = [];
+    elements.pageScanBadge.textContent = "未检测";
+    elements.pageScanBadge.classList.remove("ready");
+    elements.pageScanSummary.textContent = "请切换到雨课堂答题页。";
+    return;
+  }
+
+  await scanQuizPage({ announce: false });
+}
+
+async function scanQuizPage({ announce = false } = {}) {
+  const tab = await getActiveTab();
+  if (!isSupportedQuizTab(tab) || !tab.id) {
+    state.quizFrameId = null;
+    state.quizQuestions = [];
+    elements.pageScanBadge.textContent = "未检测";
+    elements.pageScanBadge.classList.remove("ready");
+    elements.pageScanSummary.textContent = "请切换到雨课堂答题页。";
+    if (announce) showStatus(elements.autoAnswerStatus, "当前标签页不是雨课堂答题页。", true);
+    return [];
+  }
+
+  elements.scanPageButton.disabled = true;
+  if (announce) showStatus(elements.autoAnswerStatus, "正在扫描题目…", false);
+
+  try {
+    const injections = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: scanRainClassroomPage
+    });
+    const matches = injections
+      .map((entry) => ({
+        frameId: entry.frameId ?? 0,
+        questions: Array.isArray(entry.result?.questions) ? entry.result.questions : []
+      }))
+      .filter((entry) => entry.questions.length > 0)
+      .sort((left, right) => right.questions.length - left.questions.length);
+
+    const match = matches[0];
+    state.quizFrameId = match?.frameId ?? null;
+    state.quizQuestions = match?.questions || [];
+
+    const count = state.quizQuestions.length;
+    elements.pageScanBadge.textContent = count ? `${count} 题` : "0 题";
+    elements.pageScanBadge.classList.toggle("ready", count > 0);
+    elements.pageScanSummary.textContent = count
+      ? `已读取 ${count} 题，可开始自动答题。`
+      : "页面中没有找到可作答题目。";
+    if (announce) {
+      showStatus(elements.autoAnswerStatus, count ? `扫描完成：共 ${count} 题。` : "页面中没有找到可作答题目。", !count);
+    }
+    return state.quizQuestions;
+  } catch (error) {
+    state.quizFrameId = null;
+    state.quizQuestions = [];
+    elements.pageScanBadge.textContent = "扫描失败";
+    elements.pageScanBadge.classList.remove("ready");
+    elements.pageScanSummary.textContent = "请刷新答题页后重试。";
+    if (announce) showStatus(elements.autoAnswerStatus, error.message || "扫描题目失败。", true);
+    return [];
+  } finally {
+    elements.scanPageButton.disabled = false;
+  }
+}
+
+async function autoAnswerQuiz() {
+  const tab = await getActiveTab();
+  if (!isSupportedQuizTab(tab) || !tab.id) {
+    showStatus(elements.autoAnswerStatus, "请先打开雨课堂答题页。", true);
+    return;
+  }
+
+  const questions = state.quizQuestions.length
+    ? state.quizQuestions
+    : await scanQuizPage({ announce: false });
+  if (!questions.length) {
+    showStatus(elements.autoAnswerStatus, "页面中没有找到可作答题目。", true);
+    return;
+  }
+
+  setAutoAnswerBusy(true);
+  showStatus(elements.autoAnswerStatus, `正在请求模型答案，共 ${questions.length} 题…`, false);
+
+  try {
+    const answers = await requestQuizAnswers(questions);
+    if (!answers.length) throw new Error("模型没有返回答案。");
+
+    showStatus(elements.autoAnswerStatus, `已收到 ${answers.length} 个答案，正在填写页面…`, false);
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, frameIds: [state.quizFrameId ?? 0] },
+      func: fillRainClassroomPage,
+      args: [answers]
+    });
+    const result = injection?.result || { filled: 0, missed: questions.length };
+    const missing = Math.max(0, questions.length - result.filled);
+    showStatus(
+      elements.autoAnswerStatus,
+      `已填写 ${result.filled}/${questions.length} 题${missing ? `，${missing} 题需要手动确认` : ""}。`,
+      missing > 0
+    );
+
+    if (elements.autoSubmitCheckbox.checked && result.filled > 0) {
+      showStatus(elements.autoAnswerStatus, "答案已填写，正在触发交卷…", false);
+      await submitQuizPage(tab.id, state.quizFrameId ?? 0);
+      showStatus(elements.autoAnswerStatus, "已触发页面交卷流程。", false);
+    }
+  } catch (error) {
+    showStatus(elements.autoAnswerStatus, error.message || "自动答题失败。", true);
+  } finally {
+    setAutoAnswerBusy(false);
+  }
+}
+
+async function requestQuizAnswers(questions) {
+  const batchSize = 10;
+  const batches = [];
+  for (let index = 0; index < questions.length; index += batchSize) {
+    batches.push(questions.slice(index, index + batchSize));
+  }
+
+  const responses = await Promise.all(batches.map(async (batch, index) => {
+    const response = await chrome.runtime.sendMessage({
+      type: "ANSWER_BATCH",
+      payload: { questions: batch }
+    });
+    if (!response?.ok) {
+      throw new Error(`第 ${index + 1} 批请求失败：${response?.error || "接口请求失败"}`);
+    }
+    return response.result.answers || [];
+  }));
+
+  return responses.flat();
+}
+
+function setAutoAnswerBusy(busy) {
+  elements.autoAnswerButton.disabled = busy;
+  elements.scanPageButton.disabled = busy;
+  elements.autoAnswerButton.firstElementChild.textContent = busy ? "正在答题…" : "自动答题";
+}
+
+async function submitQuizPage(tabId, frameId) {
+  await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [frameId] },
+    func: clickQuizSubmitButton
+  });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [frameId] },
+    func: confirmQuizSubmitDialog
+  });
+}
+
+function scanRainClassroomPage() {
+  const selectors = [
+    ".exam-main--content .subject-item",
+    "[data-question-id]",
+    ".question-item"
+  ];
+  const roots = [];
+  selectors.forEach((selector) => {
+    document.querySelectorAll(selector).forEach((element) => {
+      if (!roots.includes(element)) roots.push(element);
+    });
+  });
+
+  const orderedRoots = roots
+    .filter((root) => root.querySelector("input[type='radio'], input[type='checkbox'], textarea, input[type='text'], [contenteditable='true']"));
+
+  return {
+    questions: orderedRoots.map((root, index) => {
+      const typeText = root.querySelector(".item-type")?.innerText || "";
+      let type = "single";
+      if (/多选/.test(typeText) || root.querySelector("input[type='checkbox']")) type = "multiple";
+      else if (/判断/.test(typeText)) type = "judge";
+      else if (/填空|简答|问答/.test(typeText) || root.querySelector("textarea, [contenteditable='true']")) type = "text";
+
+      const stem = String(
+        root.querySelector(".item-body h4, .question-stem, h4")?.innerText || ""
+      ).replace(/\s+/g, " ").trim();
+      const options = [...root.querySelectorAll("label.el-radio, label.el-checkbox")].map((label, optionIndex) => {
+        const input = label.querySelector("input");
+        const rawKey = String(input?.value || label.dataset.optionKey || String.fromCharCode(65 + optionIndex)).toUpperCase();
+        const optionText = label.querySelector(".radioText, .checkboxText")?.innerText;
+        const fallbackText = rawKey === "TRUE" ? "正确" : rawKey === "FALSE" ? "错误" : label.innerText;
+        const text = String(optionText ?? fallbackText ?? "").replace(/\s+/g, " ").trim();
+        return { key: rawKey, text };
+      });
+
+      return {
+        id: root.dataset.questionId || `q${index + 1}`,
+        type,
+        stem,
+        options
+      };
+    })
+  };
+}
+
+function fillRainClassroomPage(answers) {
+  const selectors = [
+    ".exam-main--content .subject-item",
+    "[data-question-id]",
+    ".question-item"
+  ];
+  const roots = [];
+  selectors.forEach((selector) => {
+    document.querySelectorAll(selector).forEach((element) => {
+      if (!roots.includes(element)) roots.push(element);
+    });
+  });
+  const orderedRoots = roots
+    .filter((root) => root.querySelector("input[type='radio'], input[type='checkbox'], textarea, input[type='text'], [contenteditable='true']"));
+
+  const answerMap = new Map((Array.isArray(answers) ? answers : []).map((answer) => [String(answer.id), answer]));
+  let filled = 0;
+  let firstFilled = null;
+
+  const normalizeKeys = (value) => {
+    if (Array.isArray(value)) return [...new Set(value.flatMap(normalizeKeys))];
+    const text = String(value ?? "").toUpperCase();
+    if (/^(TRUE|正确|对|T)$/.test(text)) return ["TRUE"];
+    if (/^(FALSE|错误|错|F)$/.test(text)) return ["FALSE"];
+    return [...new Set(text.match(/[A-Z]/g) || [])];
+  };
+
+  orderedRoots.forEach((root, index) => {
+    const id = root.dataset.questionId || `q${index + 1}`;
+    const answer = answerMap.get(id);
+    if (!answer) return;
+    const choice = answer.choice ?? answer.answer;
+    const typeText = root.querySelector(".item-type")?.innerText || "";
+    const textField = root.querySelector("textarea, input[type='text'], [contenteditable='true']");
+
+    if (/填空|简答|问答/.test(typeText) || textField) {
+      if (!textField || choice == null) return;
+      if (textField instanceof HTMLTextAreaElement || textField instanceof HTMLInputElement) {
+        const prototype = textField instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(textField, String(choice));
+      } else {
+        textField.textContent = String(choice);
+      }
+      textField.dispatchEvent(new Event("input", { bubbles: true }));
+      textField.dispatchEvent(new Event("change", { bubbles: true }));
+      filled += 1;
+      firstFilled ||= root;
+      return;
+    }
+
+    const wantedKeys = normalizeKeys(choice);
+    if (!wantedKeys.length) return;
+    const isMultiple = /多选/.test(typeText) || Boolean(root.querySelector("input[type='checkbox']"));
+    let matched = false;
+    root.querySelectorAll("label.el-radio, label.el-checkbox").forEach((label) => {
+      const input = label.querySelector("input");
+      if (!input) return;
+      const key = String(input.value || label.dataset.optionKey || "").toUpperCase();
+      const shouldSelect = wantedKeys.includes(key);
+      if (shouldSelect) matched = true;
+      if (input.checked === shouldSelect || (!isMultiple && !shouldSelect)) return;
+      label.click();
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    if (matched) {
+      filled += 1;
+      firstFilled ||= root;
+    }
+  });
+
+  firstFilled?.scrollIntoView({ behavior: "smooth", block: "center" });
+  return { filled, missed: orderedRoots.length - filled };
+}
+
+function clickQuizSubmitButton() {
+  const buttons = [...document.querySelectorAll("button.tosubmit, button")];
+  const submitButton = buttons.find((button) => {
+    const text = button.innerText.trim();
+    return text === "交卷" && button.getClientRects().length > 0 && !button.disabled;
+  });
+  submitButton?.click();
+  return Boolean(submitButton);
+}
+
+function confirmQuizSubmitDialog() {
+  const dialogs = [...document.querySelectorAll(".el-dialog__wrapper, [role='dialog']")]
+    .filter((dialog) => dialog.getClientRects().length > 0 && !dialog.classList.contains("pswp"));
+  for (const dialog of dialogs) {
+    const confirmButton = [...dialog.querySelectorAll("button")].find((button) => {
+      const text = button.innerText.trim();
+      return /^(确定|确认交卷|提交)$/.test(text) && !button.disabled;
+    });
+    if (confirmButton) {
+      confirmButton.click();
+      return true;
+    }
+  }
+  return false;
+}
+
+async function captureSelectedText() {
+  try {
+    const tab = await getActiveTab();
+    if (!tab?.id) throw new Error("找不到当前标签页。");
+    const [{ result = "" } = {}] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => window.getSelection()?.toString().trim() || ""
+    });
+    const text = String(result || "").trim();
+    if (!text) {
+      showStatus(elements.statusMessage, "页面上还没有选中文字。", true);
+      return;
+    }
+    elements.questionInput.value = text;
+    elements.questionInput.dispatchEvent(new Event("input"));
+    elements.questionInput.focus();
+    hideStatus(elements.statusMessage);
+  } catch (error) {
+    showStatus(elements.statusMessage, error.message || "读取选中文字失败。", true);
+  }
+}
+
+function clearQuestion() {
+  elements.questionInput.value = "";
+  elements.questionInput.dispatchEvent(new Event("input"));
+  clearImage();
+  hideStatus(elements.statusMessage);
+  elements.answerCard.classList.add("hidden");
+  state.currentResult = null;
+  state.currentQuestion = "";
+}
+
+function handleImage(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  if (file.size > 8 * 1024 * 1024) {
+    showStatus(elements.statusMessage, "图片大小请控制在 8 MB 以内。", true);
+    clearImage();
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    state.imageDataUrl = String(reader.result || "");
+    elements.previewImage.src = state.imageDataUrl;
+    elements.imagePreview.classList.remove("hidden");
+  };
+  reader.readAsDataURL(file);
+}
+
+function clearImage() {
+  state.imageDataUrl = "";
+  elements.imageInput.value = "";
+  elements.previewImage.removeAttribute("src");
+  elements.imagePreview.classList.add("hidden");
+}
+
+async function askQuestion() {
+  const question = elements.questionInput.value.trim();
+  if (!question && !state.imageDataUrl) {
+    showStatus(elements.statusMessage, "请粘贴题目文字，或上传一张题目图片。", true);
+    return;
+  }
+  setBusy(true);
+  showStatus(elements.statusMessage, "正在请求模型并整理解析……", false);
+  elements.answerCard.classList.add("hidden");
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "ASK_AI",
+      payload: {
+        mode: state.mode,
+        question,
+        imageDataUrl: state.imageDataUrl
+      }
+    });
+    if (!response?.ok) throw new Error(response?.error || "接口请求失败。");
+    state.currentQuestion = question || "图片题目";
+    state.currentResult = response.result;
+    renderAnswer(response.result);
+    hideStatus(elements.statusMessage);
+  } catch (error) {
+    showStatus(elements.statusMessage, error.message || "生成解析失败。", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+function setBusy(busy) {
+  elements.askButton.disabled = busy;
+  elements.askButton.firstElementChild.textContent = busy ? "正在分析……" : "生成解析";
+}
+
+function renderAnswer(result) {
+  elements.answerModel.textContent = result.model || "AI";
+  elements.answerTime.textContent = formatElapsed(result.elapsedMs);
+  renderSafeMarkdown(elements.answerContent, result.answer || "模型没有返回文本内容。");
+  elements.answerCard.classList.remove("hidden");
+}
+
+function renderSafeMarkdown(container, text) {
+  container.replaceChildren();
+  const blocks = String(text).split(/\n{2,}/);
+  blocks.forEach((block) => {
+    const trimmed = block.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith("```") && trimmed.endsWith("```")) {
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = trimmed.replace(/^```[^\n]*\n?/, "").replace(/```$/, "");
+      pre.append(code);
+      container.append(pre);
+      return;
+    }
+
+    const paragraph = document.createElement("p");
+    const lines = trimmed.split("\n");
+    lines.forEach((line, index) => {
+      if (index) paragraph.append(document.createElement("br"));
+      appendInlineText(paragraph, line);
+    });
+    container.append(paragraph);
+  });
+}
+
+function appendInlineText(parent, line) {
+  const tokenMatch = line.match(/^【([^】]+)】\s*(.*)$/);
+  if (tokenMatch) {
+    const token = document.createElement("span");
+    token.className = "section-token";
+    token.textContent = tokenMatch[1];
+    parent.append(token, document.createElement("br"));
+    line = tokenMatch[2];
+  }
+
+  const parts = line.split(/(\*\*[^*]+\*\*)/g);
+  parts.forEach((part) => {
+    if (/^\*\*[^*]+\*\*$/.test(part)) {
+      const strong = document.createElement("strong");
+      strong.textContent = part.slice(2, -2);
+      parent.append(strong);
+    } else {
+      parent.append(document.createTextNode(part));
+    }
+  });
+}
+
+async function copyCurrentAnswer() {
+  if (!state.currentResult?.answer) return;
+  await navigator.clipboard.writeText(state.currentResult.answer);
+  showStatus(elements.statusMessage, "解析已复制到剪贴板。", false);
+}
+
+async function saveCurrentAnswer() {
+  if (!state.currentResult?.answer || !state.currentQuestion) return;
+  const alreadySaved = state.history.some((item) => item.question === state.currentQuestion && item.answer === state.currentResult.answer);
+  if (alreadySaved) {
+    showStatus(elements.statusMessage, "这条记录已经保存在错题本。", false);
+    return;
+  }
+
+  state.history.unshift({
+    id: crypto.randomUUID(),
+    question: state.currentQuestion,
+    answer: state.currentResult.answer,
+    model: state.currentResult.model || "AI",
+    createdAt: new Date().toISOString()
+  });
+  state.history = state.history.slice(0, 100);
+  await chrome.storage.local.set({ history: state.history });
+  renderHistory();
+  showStatus(elements.statusMessage, "已存入错题记录。", false);
+}
+
+function renderHistory() {
+  elements.historyList.replaceChildren();
+  elements.emptyHistory.classList.toggle("hidden", state.history.length > 0);
+
+  state.history.forEach((item) => {
+    const card = document.createElement("article");
+    card.className = "history-card";
+
+    const header = document.createElement("header");
+    const date = document.createElement("span");
+    date.textContent = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(item.createdAt));
+    const model = document.createElement("span");
+    model.textContent = item.model;
+    header.append(date, model);
+
+    const title = document.createElement("h3");
+    title.textContent = item.question;
+    const preview = document.createElement("p");
+    preview.textContent = item.answer;
+
+    const actions = document.createElement("div");
+    actions.className = "history-actions";
+    const loadButton = document.createElement("button");
+    loadButton.className = "small-button";
+    loadButton.type = "button";
+    loadButton.textContent = "查看";
+    loadButton.addEventListener("click", () => loadHistoryItem(item));
+    const deleteButton = document.createElement("button");
+    deleteButton.className = "small-button";
+    deleteButton.type = "button";
+    deleteButton.textContent = "删除";
+    deleteButton.addEventListener("click", () => deleteHistoryItem(item.id));
+    actions.append(loadButton, deleteButton);
+
+    card.append(header, title, preview, actions);
+    elements.historyList.append(card);
+  });
+}
+
+function loadHistoryItem(item) {
+  state.currentQuestion = item.question;
+  state.currentResult = { answer: item.answer, model: item.model, elapsedMs: 0 };
+  elements.questionInput.value = item.question === "图片题目" ? "" : item.question;
+  elements.questionInput.dispatchEvent(new Event("input"));
+  renderAnswer(state.currentResult);
+  activateView("askView");
+}
+
+async function deleteHistoryItem(id) {
+  state.history = state.history.filter((item) => item.id !== id);
+  await chrome.storage.local.set({ history: state.history });
+  renderHistory();
+}
+
+async function clearHistory() {
+  if (!state.history.length) return;
+  state.history = [];
+  await chrome.storage.local.set({ history: [] });
+  renderHistory();
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  const config = readSettingsForm();
+  if (!config.baseUrl || !config.model) {
+    showStatus(elements.settingsStatus, "请填写接口地址和文本模型。", true);
+    return;
+  }
+
+  try {
+    await requestOriginPermission(config.baseUrl);
+    await chrome.storage.local.set({ config });
+    updateConnectionLabel(config);
+    showStatus(elements.settingsStatus, "配置已保存。", false);
+  } catch (error) {
+    showStatus(elements.settingsStatus, error.message || "配置保存失败。", true);
+  }
+}
+
+async function testAPI() {
+  const config = readSettingsForm();
+  elements.testApiButton.disabled = true;
+  showStatus(elements.settingsStatus, "正在测试接口连接……", false);
+  try {
+    await requestOriginPermission(config.baseUrl);
+    await chrome.storage.local.set({ config });
+    const response = await chrome.runtime.sendMessage({ type: "TEST_API" });
+    if (!response?.ok) throw new Error(response?.error || "测试失败。");
+    updateConnectionLabel(config);
+    showStatus(elements.settingsStatus, `连接成功：${response.result || "模型已响应"}`, false);
+  } catch (error) {
+    showStatus(elements.settingsStatus, error.message || "接口测试失败。", true);
+  } finally {
+    elements.testApiButton.disabled = false;
+  }
+}
+
+async function requestOriginPermission(baseUrl) {
+  let url;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error("接口地址格式不正确。");
+  }
+  if (!["https:", "http:"].includes(url.protocol)) {
+    throw new Error("接口地址需要使用 http 或 https。");
+  }
+  const origin = `${url.origin}/*`;
+  const granted = await chrome.permissions.contains({ origins: [origin] });
+  if (granted) return;
+  const accepted = await chrome.permissions.request({ origins: [origin] });
+  if (!accepted) throw new Error("需要授予该接口域名的网络访问权限。");
+}
+
+function readSettingsForm() {
+  return {
+    baseUrl: elements.baseUrlInput.value.trim(),
+    apiKey: elements.apiKeyInput.value.trim(),
+    model: elements.modelInput.value.trim(),
+    visionModel: elements.visionModelInput.value.trim(),
+    temperature: Number(elements.temperatureInput.value)
+  };
+}
+
+function populateSettings(config) {
+  elements.baseUrlInput.value = config.baseUrl || DEFAULT_CONFIG.baseUrl;
+  elements.apiKeyInput.value = config.apiKey || "";
+  elements.modelInput.value = config.model || DEFAULT_CONFIG.model;
+  elements.visionModelInput.value = config.visionModel || "";
+  elements.temperatureInput.value = String(config.temperature ?? DEFAULT_CONFIG.temperature);
+  elements.temperatureOutput.textContent = elements.temperatureInput.value;
+}
+
+function updateConnectionLabel(config) {
+  elements.connectionLabel.textContent = config.apiKey && config.model ? `已配置 · ${config.model}` : "等待配置模型";
+}
+
+function toggleKeyVisibility() {
+  const visible = elements.apiKeyInput.type === "text";
+  elements.apiKeyInput.type = visible ? "password" : "text";
+  elements.toggleKeyButton.textContent = visible ? "显示" : "隐藏";
+}
+
+function showStatus(element, message, error) {
+  element.textContent = message;
+  element.classList.remove("hidden");
+  element.classList.toggle("error", error);
+}
+
+function hideStatus(element) {
+  element.classList.add("hidden");
+  element.textContent = "";
+}
+
+function formatElapsed(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "历史记录";
+  if (ms < 1000) return `${ms} ms`;
+  return `${(ms / 1000).toFixed(1)} 秒`;
+}

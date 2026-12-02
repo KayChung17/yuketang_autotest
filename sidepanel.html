@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>雨课堂 AI 学习助手</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-mark">YT</div>
+    <div class="brand-copy">
+      <strong>AI 学习助手</strong>
+      <span id="connectionLabel">等待配置模型</span>
+    </div>
+    <button id="openSettingsButton" class="icon-button" type="button" title="打开设置" aria-label="打开设置">⚙</button>
+  </header>
+
+  <nav class="tabs" aria-label="功能导航">
+    <button class="tab active" type="button" data-view="askView">学习问答</button>
+    <button class="tab" type="button" data-view="historyView">错题记录</button>
+    <button class="tab" type="button" data-view="settingsView">接口设置</button>
+  </nav>
+
+  <main>
+    <section id="askView" class="view active">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">STUDY MODE</p>
+          <h1>把题目变成可理解的答案</h1>
+        </div>
+        <button id="clearQuestionButton" class="text-button" type="button">清空</button>
+      </div>
+
+      <section class="automation-card" aria-labelledby="automationTitle">
+        <div class="automation-heading">
+          <div>
+            <p class="eyebrow">QUIZ AUTOMATION</p>
+            <h2 id="automationTitle">当前答题页</h2>
+          </div>
+          <span id="pageScanBadge" class="scan-badge">等待扫描</span>
+        </div>
+        <p id="pageScanSummary" class="automation-summary">打开雨课堂答题页后，可扫描题目并自动填写答案。</p>
+        <div class="automation-actions">
+          <button id="scanPageButton" class="secondary-button" type="button">扫描题目</button>
+          <button id="autoAnswerButton" class="primary-button automation-primary" type="button">
+            <span>自动答题</span>
+            <span aria-hidden="true">→</span>
+          </button>
+        </div>
+        <label class="automation-option">
+          <input id="autoSubmitCheckbox" type="checkbox">
+          <span>全部填写后自动交卷</span>
+        </label>
+        <div id="autoAnswerStatus" class="status hidden" role="status"></div>
+      </section>
+
+      <div class="mode-switch" role="group" aria-label="回答模式">
+        <button class="mode-button active" type="button" data-mode="solve">解题解析</button>
+        <button class="mode-button" type="button" data-mode="concept">概念讲解</button>
+        <button class="mode-button" type="button" data-mode="review">检查答案</button>
+      </div>
+
+      <label class="field-label" for="questionInput">题目或问题</label>
+      <div class="input-shell">
+        <textarea id="questionInput" placeholder="粘贴题目，写下你的答案，或补充希望重点讲解的内容……"></textarea>
+        <div class="input-toolbar">
+          <button id="selectionButton" class="small-button" type="button">读取当前页选中文字</button>
+          <span id="charCount">0 字</span>
+        </div>
+      </div>
+
+      <label class="upload-zone" for="imageInput">
+        <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+        <span class="upload-icon">＋</span>
+        <span>
+          <strong>添加题目图片</strong>
+          <small>需要视觉模型；图片只发送到你配置的接口</small>
+        </span>
+      </label>
+
+      <div id="imagePreview" class="image-preview hidden">
+        <img id="previewImage" alt="题目图片预览">
+        <button id="removeImageButton" type="button" aria-label="移除图片">×</button>
+      </div>
+
+      <button id="askButton" class="primary-button" type="button">
+        <span>生成解析</span>
+        <span aria-hidden="true">→</span>
+      </button>
+
+      <div id="statusMessage" class="status hidden" role="status"></div>
+
+      <article id="answerCard" class="answer-card hidden">
+        <div class="answer-meta">
+          <span id="answerModel">AI</span>
+          <span id="answerTime">刚刚</span>
+        </div>
+        <div id="answerContent" class="answer-content"></div>
+        <div class="answer-actions">
+          <button id="copyAnswerButton" class="small-button" type="button">复制结果</button>
+          <button id="saveAnswerButton" class="small-button" type="button">存入错题记录</button>
+        </div>
+      </article>
+
+      <p class="assistant-note">AI 结果用于复习与自查。提交答案前请结合课程材料独立核对。</p>
+    </section>
+
+    <section id="historyView" class="view">
+      <div class="section-heading compact">
+        <div>
+          <p class="eyebrow">REVIEW LOG</p>
+          <h1>错题记录</h1>
+        </div>
+        <button id="clearHistoryButton" class="text-button" type="button">全部清空</button>
+      </div>
+      <div id="historyList" class="history-list"></div>
+      <div id="emptyHistory" class="empty-state">
+        <span>∅</span>
+        <strong>还没有记录</strong>
+        <p>生成解析后点击“存入错题记录”，复习要点会保存在本机。</p>
+      </div>
+    </section>
+
+    <section id="settingsView" class="view">
+      <div class="section-heading compact">
+        <div>
+          <p class="eyebrow">MODEL API</p>
+          <h1>接口设置</h1>
+        </div>
+      </div>
+
+      <form id="settingsForm" class="settings-form">
+        <label>
+          <span>兼容接口基础地址</span>
+          <input id="baseUrlInput" type="url" required placeholder="https://api.example.com/v1">
+          <small>系统会在末尾自动补全 <code>/chat/completions</code></small>
+        </label>
+
+        <label>
+          <span>API Key</span>
+          <div class="secret-input">
+            <input id="apiKeyInput" type="password" autocomplete="off" placeholder="sk-...">
+            <button id="toggleKeyButton" type="button">显示</button>
+          </div>
+          <small>密钥仅保存在扩展本地存储中</small>
+        </label>
+
+        <div class="two-columns">
+          <label>
+            <span>文本模型</span>
+            <input id="modelInput" type="text" required placeholder="gpt-4o-mini">
+          </label>
+          <label>
+            <span>视觉模型</span>
+            <input id="visionModelInput" type="text" placeholder="可选">
+          </label>
+        </div>
+
+        <label>
+          <span>温度：<output id="temperatureOutput">0.2</output></span>
+          <input id="temperatureInput" type="range" min="0" max="1" step="0.1" value="0.2">
+          <small>低温度更适合稳定解题，较高温度适合扩展讲解</small>
+        </label>
+
+        <div class="form-actions">
+          <button id="saveSettingsButton" class="primary-button" type="submit">保存配置</button>
+          <button id="testApiButton" class="secondary-button" type="button">测试接口</button>
+        </div>
+      </form>
+
+      <div id="settingsStatus" class="status hidden" role="status"></div>
+
+      <aside class="privacy-card">
+        <strong>数据范围</strong>
+        <p>点击“自动答题”后，扩展会读取当前答题页的题目并发送到你填写的 AI 接口。粘贴的文字和上传的图片也会发送到同一接口。</p>
+      </aside>
+    </section>
+  </main>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

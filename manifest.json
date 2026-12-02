@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "雨课堂 AI 学习助手",
+  "version": "0.2.0",
+  "description": "识别雨课堂答题页，调用自定义 AI 接口自动填答并生成学习记录。",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "sidePanel",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.yuketang.cn/*",
+    "https://yuketang.cn/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "打开雨课堂 AI 学习助手"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  }
+}
