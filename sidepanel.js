@@ -13,7 +13,8 @@ const state = {
   currentQuestion: "",
   history: [],
   quizFrameId: null,
-  quizQuestions: []
+  quizQuestions: [],
+  quizPage: { title: "", url: "" }
 };
 
 const elements = {
@@ -125,11 +126,11 @@ async function getActiveTab() {
   return tab;
 }
 
-function isSupportedQuizTab(tab) {
+function isSupportedPage(tab) {
   if (!tab?.url) return false;
   try {
     const url = new URL(tab.url);
-    return /(^|\.)yuketang\.cn$/i.test(url.hostname);
+    return ["http:", "https:"].includes(url.protocol);
   } catch {
     return false;
   }
@@ -137,12 +138,13 @@ function isSupportedQuizTab(tab) {
 
 async function refreshQuizPageStatus() {
   const tab = await getActiveTab();
-  if (!isSupportedQuizTab(tab)) {
+  if (!isSupportedPage(tab)) {
     state.quizFrameId = null;
     state.quizQuestions = [];
+    state.quizPage = { title: "", url: "" };
     elements.pageScanBadge.textContent = "未检测";
     elements.pageScanBadge.classList.remove("ready");
-    elements.pageScanSummary.textContent = "请切换到雨课堂答题页。";
+    elements.pageScanSummary.textContent = "请切换到包含答题控件的网页。";
     return;
   }
 
@@ -151,13 +153,14 @@ async function refreshQuizPageStatus() {
 
 async function scanQuizPage({ announce = false } = {}) {
   const tab = await getActiveTab();
-  if (!isSupportedQuizTab(tab) || !tab.id) {
+  if (!isSupportedPage(tab) || !tab.id) {
     state.quizFrameId = null;
     state.quizQuestions = [];
+    state.quizPage = { title: "", url: "" };
     elements.pageScanBadge.textContent = "未检测";
     elements.pageScanBadge.classList.remove("ready");
-    elements.pageScanSummary.textContent = "请切换到雨课堂答题页。";
-    if (announce) showStatus(elements.autoAnswerStatus, "当前标签页不是雨课堂答题页。", true);
+    elements.pageScanSummary.textContent = "请切换到包含答题控件的网页。";
+    if (announce) showStatus(elements.autoAnswerStatus, "当前标签页不是普通网页。", true);
     return [];
   }
 
@@ -167,7 +170,8 @@ async function scanQuizPage({ announce = false } = {}) {
   try {
     const injections = await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
-      func: scanRainClassroomPage
+      func: quizPageAutomation,
+      args: [{ action: "scan" }]
     });
     const matches = injections
       .map((entry) => ({
@@ -180,6 +184,10 @@ async function scanQuizPage({ announce = false } = {}) {
     const match = matches[0];
     state.quizFrameId = match?.frameId ?? null;
     state.quizQuestions = match?.questions || [];
+    state.quizPage = {
+      title: tab.title || "",
+      url: tab.url || ""
+    };
 
     const count = state.quizQuestions.length;
     elements.pageScanBadge.textContent = count ? `${count} 题` : "0 题";
@@ -194,6 +202,7 @@ async function scanQuizPage({ announce = false } = {}) {
   } catch (error) {
     state.quizFrameId = null;
     state.quizQuestions = [];
+    state.quizPage = { title: "", url: "" };
     elements.pageScanBadge.textContent = "扫描失败";
     elements.pageScanBadge.classList.remove("ready");
     elements.pageScanSummary.textContent = "请刷新答题页后重试。";
@@ -206,8 +215,8 @@ async function scanQuizPage({ announce = false } = {}) {
 
 async function autoAnswerQuiz() {
   const tab = await getActiveTab();
-  if (!isSupportedQuizTab(tab) || !tab.id) {
-    showStatus(elements.autoAnswerStatus, "请先打开雨课堂答题页。", true);
+  if (!isSupportedPage(tab) || !tab.id) {
+    showStatus(elements.autoAnswerStatus, "请先打开包含答题控件的网页。", true);
     return;
   }
 
@@ -229,15 +238,16 @@ async function autoAnswerQuiz() {
     showStatus(elements.autoAnswerStatus, `已收到 ${answers.length} 个答案，正在填写页面…`, false);
     const [injection] = await chrome.scripting.executeScript({
       target: { tabId: tab.id, frameIds: [state.quizFrameId ?? 0] },
-      func: fillRainClassroomPage,
-      args: [answers]
+      func: quizPageAutomation,
+      args: [{ action: "fill", answers }]
     });
     const result = injection?.result || { filled: 0, missed: questions.length };
     const missing = Math.max(0, questions.length - result.filled);
+    const partialCount = Array.isArray(result.partial) ? result.partial.length : 0;
     showStatus(
       elements.autoAnswerStatus,
-      `已填写 ${result.filled}/${questions.length} 题${missing ? `，${missing} 题需要手动确认` : ""}。`,
-      missing > 0
+      `已填写 ${result.filled}/${questions.length} 题${partialCount ? `，${partialCount} 题仅选择了部分答案` : ""}${missing ? `，${missing} 题需要手动确认` : ""}。`,
+      missing > 0 || partialCount > 0
     );
 
     if (elements.autoSubmitCheckbox.checked && result.filled > 0) {
@@ -262,7 +272,7 @@ async function requestQuizAnswers(questions) {
   const responses = await Promise.all(batches.map(async (batch, index) => {
     const response = await chrome.runtime.sendMessage({
       type: "ANSWER_BATCH",
-      payload: { questions: batch }
+      payload: { questions: batch, page: state.quizPage }
     });
     if (!response?.ok) {
       throw new Error(`第 ${index + 1} 批请求失败：${response?.error || "接口请求失败"}`);
@@ -291,133 +301,295 @@ async function submitQuizPage(tabId, frameId) {
   });
 }
 
-function scanRainClassroomPage() {
-  const selectors = [
+function quizPageAutomation(payload) {
+  const action = payload?.action || "scan";
+  const normalize = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
+  const questionSelectors = [
     ".exam-main--content .subject-item",
     "[data-question-id]",
-    ".question-item"
+    ".ques-box",
+    ".question-item",
+    ".question-card",
+    ".question-block",
+    ".quiz-question",
+    ".exam-question",
+    ".subject-item",
+    ".problem-item",
+    ".question"
   ];
-  const roots = [];
-  selectors.forEach((selector) => {
-    document.querySelectorAll(selector).forEach((element) => {
-      if (!roots.includes(element)) roots.push(element);
-    });
-  });
+  const controlSelector = [
+    "input[type='radio']",
+    "input[type='checkbox']",
+    "select",
+    "textarea",
+    "input[type='text']",
+    "input:not([type])",
+    "input[type='number']",
+    "[contenteditable]:not([contenteditable='false'])",
+    "[role='radio']",
+    "[role='checkbox']"
+  ].join(",");
+  const optionSelector = [
+    "input[type='radio']",
+    "input[type='checkbox']",
+    "[role='radio']",
+    "[role='checkbox']"
+  ].join(",");
+  const textFieldSelector = [
+    "textarea",
+    "input[type='text']",
+    "input:not([type])",
+    "input[type='number']",
+    "[contenteditable]:not([contenteditable='false'])"
+  ].join(",");
 
-  const orderedRoots = roots
-    .filter((root) => root.querySelector("input[type='radio'], input[type='checkbox'], textarea, input[type='text'], [contenteditable='true']"));
-
-  return {
-    questions: orderedRoots.map((root, index) => {
-      const typeText = root.querySelector(".item-type")?.innerText || "";
-      let type = "single";
-      if (/多选/.test(typeText) || root.querySelector("input[type='checkbox']")) type = "multiple";
-      else if (/判断/.test(typeText)) type = "judge";
-      else if (/填空|简答|问答/.test(typeText) || root.querySelector("textarea, [contenteditable='true']")) type = "text";
-
-      const stem = String(
-        root.querySelector(".item-body h4, .question-stem, h4")?.innerText || ""
-      ).replace(/\s+/g, " ").trim();
-      const options = [...root.querySelectorAll("label.el-radio, label.el-checkbox")].map((label, optionIndex) => {
-        const input = label.querySelector("input");
-        const rawKey = String(input?.value || label.dataset.optionKey || String.fromCharCode(65 + optionIndex)).toUpperCase();
-        const optionText = label.querySelector(".radioText, .checkboxText")?.innerText;
-        const fallbackText = rawKey === "TRUE" ? "正确" : rawKey === "FALSE" ? "错误" : label.innerText;
-        const text = String(optionText ?? fallbackText ?? "").replace(/\s+/g, " ").trim();
-        return { key: rawKey, text };
-      });
-
-      return {
-        id: root.dataset.questionId || `q${index + 1}`,
-        type,
-        stem,
-        options
-      };
-    })
+  const isVisible = (element) => {
+    const style = getComputedStyle(element);
+    return style.display !== "none" && style.visibility !== "hidden" && element.getClientRects().length > 0;
   };
-}
+  const isExcluded = (element) => Boolean(element.closest("header, nav, footer, [role='navigation'], [role='banner'], [role='contentinfo']"));
+  const rootControls = (root) => [...root.querySelectorAll(controlSelector)];
+  const hasUsefulShape = (root) => {
+    const controls = rootControls(root);
+    const text = normalize(root.innerText);
+    return controls.length > 0 && controls.length <= 80 && text.length >= 8 && text.length <= 12_000;
+  };
 
-function fillRainClassroomPage(answers) {
-  const selectors = [
-    ".exam-main--content .subject-item",
-    "[data-question-id]",
-    ".question-item"
-  ];
   const roots = [];
-  selectors.forEach((selector) => {
-    document.querySelectorAll(selector).forEach((element) => {
-      if (!roots.includes(element)) roots.push(element);
+  questionSelectors.forEach((selector) => {
+    document.querySelectorAll(selector).forEach((root) => {
+      if (!isExcluded(root) && isVisible(root) && hasUsefulShape(root) && !roots.includes(root)) roots.push(root);
     });
   });
-  const orderedRoots = roots
-    .filter((root) => root.querySelector("input[type='radio'], input[type='checkbox'], textarea, input[type='text'], [contenteditable='true']"));
 
-  const answerMap = new Map((Array.isArray(answers) ? answers : []).map((answer) => [String(answer.id), answer]));
+  const coveredByRoot = (control) => roots.some((root) => root.contains(control));
+  const inferRoot = (control) => {
+    const optionGroup = control.closest("[role='radiogroup'], [role='group'], fieldset, .el-radio-group, .el-checkbox-group");
+    let node = optionGroup?.parentElement || control.parentElement;
+    let best = null;
+    let bestScore = 0;
+    for (let depth = 1; node && node !== document.body && depth <= 10; depth += 1, node = node.parentElement) {
+      if (isExcluded(node) || !isVisible(node)) continue;
+      const controls = rootControls(node);
+      const text = normalize(node.innerText);
+      if (!controls.length || controls.length > 50 || text.length < 8 || text.length > 8_000) continue;
+      const marker = `${node.id} ${String(node.className || "")}`.toLowerCase();
+      let score = Math.max(1, 12 - depth);
+      if (/(question|quiz|exam|subject|problem|exercise|ques)/.test(marker)) score += 24;
+      if (node.matches("[role='radiogroup'], [role='group'], fieldset, .el-radio-group, .el-checkbox-group")) score += 16;
+      if (node.querySelector("h1, h2, h3, h4, h5, h6, .title, .stem, .prompt, [class*='stem'], [class*='question-title']")) score += 10;
+      if (controls.length <= 30) score += 4;
+      score += Math.min(controls.length, 10);
+      if (score > bestScore) {
+        bestScore = score;
+        best = node;
+      }
+    }
+    return best;
+  };
+
+  [...document.querySelectorAll(controlSelector)].forEach((control) => {
+    if (coveredByRoot(control) || isExcluded(control)) return;
+    const root = inferRoot(control);
+    if (root && !roots.includes(root)) roots.push(root);
+  });
+
+  const documentOrder = new Map([...document.querySelectorAll("*")].map((element, index) => [element, index]));
+  const orderedRoots = roots
+    .filter((root) => !roots.some((other) => other !== root && root.contains(other) && hasUsefulShape(other)))
+    .sort((left, right) => (documentOrder.get(left) ?? 0) - (documentOrder.get(right) ?? 0));
+
+  const selectStemNode = (root) => {
+    const preferred = root.querySelectorAll([
+      ".ques-title",
+      ".question-stem",
+      ".stem",
+      ".subject-title",
+      ".problem-title",
+      ".prompt",
+      "[class*='question-title']",
+      "[class*='stem']",
+      "legend"
+    ].join(","));
+    for (const node of preferred) {
+      const text = normalize(node.innerText || node.textContent);
+      if (text.length >= 2 && !node.querySelector(optionSelector)) return text;
+    }
+    for (const node of root.querySelectorAll("h1, h2, h3, h4, h5, h6, p")) {
+      const text = normalize(node.innerText || node.textContent);
+      if (text.length >= 2 && !node.querySelector(optionSelector)) return text;
+    }
+    const clone = root.cloneNode(true);
+    clone.querySelectorAll(`${optionSelector}, button, [class*='option'], [class*='answer-card']`).forEach((node) => node.remove());
+    return normalize(clone.innerText || clone.textContent).slice(0, 3_000);
+  };
+
+  const cleanOptionText = (value, key) => {
+    let text = normalize(value);
+    const normalizedKey = normalize(key);
+    if (normalizedKey && text.toUpperCase().startsWith(normalizedKey.toUpperCase())) {
+      text = text.slice(normalizedKey.length);
+    }
+    return text.replace(/^[\s:：.、)\-]+/, "").trim();
+  };
+
+  const collectOptions = (root) => {
+    const options = [];
+    const nativeInputs = [...root.querySelectorAll("input[type='radio'], input[type='checkbox']")];
+    nativeInputs.forEach((input, index) => {
+      const wrapper = input.closest("label, [role='radio'], [role='checkbox']") || input.parentElement || input;
+      const key = normalize(input.value || wrapper.getAttribute("data-value") || wrapper.getAttribute("data-option") || String.fromCharCode(65 + index));
+      const rawText = wrapper.innerText || input.getAttribute("aria-label") || input.getAttribute("title") || "";
+      options.push({ key, text: cleanOptionText(rawText, key), input, wrapper, isCustom: false });
+    });
+
+    root.querySelectorAll("[role='radio'], [role='checkbox']").forEach((wrapper, index) => {
+      if (wrapper.matches("input") || wrapper.querySelector("input[type='radio'], input[type='checkbox']")) return;
+      const key = normalize(wrapper.getAttribute("data-value") || wrapper.getAttribute("data-option") || wrapper.getAttribute("aria-valuetext") || String.fromCharCode(65 + index));
+      const rawText = wrapper.innerText || wrapper.getAttribute("aria-label") || wrapper.getAttribute("title") || "";
+      options.push({ key, text: cleanOptionText(rawText, key), input: null, wrapper, isCustom: true });
+    });
+
+    const select = root.querySelector("select");
+    if (select) {
+      [...select.options].forEach((option, index) => {
+        const key = normalize(option.value || String.fromCharCode(65 + index));
+        options.push({ key, text: cleanOptionText(option.textContent, key), input: null, wrapper: option, isCustom: false, isSelect: true });
+      });
+    }
+
+    const unique = new Map();
+    options.forEach((option) => unique.set(`${option.key}\n${option.text}`, option));
+    return [...unique.values()];
+  };
+
+  const analyzeRoot = (root, index) => {
+    const typeText = normalize(root.querySelector(".item-type, [class*='question-type'], [class*='type-label']")?.innerText || root.innerText.slice(0, 160));
+    const options = collectOptions(root);
+    const textField = root.querySelector(textFieldSelector);
+    let type = "single";
+    if (options.some((option) => option.input?.type === "checkbox" || option.wrapper?.getAttribute("role") === "checkbox")) type = "multiple";
+    else if (/多选|multiple[- ]choice|select all/i.test(typeText)) type = "multiple";
+    else if (/判断|true\s*\/\s*false|true or false/i.test(typeText)) type = "judge";
+    else if (textField || /填空|简答|问答|short answer|essay/i.test(typeText)) type = "text";
+    return {
+      id: root.dataset.questionId || root.id || `q${index + 1}`,
+      type,
+      stem: selectStemNode(root),
+      options: options.map(({ key, text }) => ({ key, text }))
+    };
+  };
+
+  if (action === "scan") {
+    return {
+      page: { title: document.title, url: location.href },
+      questions: orderedRoots.map(analyzeRoot)
+    };
+  }
+
+  const answers = Array.isArray(payload?.answers) ? payload.answers : [];
+  const answerMap = new Map(answers.map((answer) => [String(answer.id), answer]));
   let filled = 0;
   let firstFilled = null;
+  const partial = [];
 
-  const normalizeKeys = (value) => {
-    if (Array.isArray(value)) return [...new Set(value.flatMap(normalizeKeys))];
-    const text = String(value ?? "").toUpperCase();
-    if (/^(TRUE|正确|对|T)$/.test(text)) return ["TRUE"];
-    if (/^(FALSE|错误|错|F)$/.test(text)) return ["FALSE"];
+  const normalizedKeys = (value) => {
+    if (Array.isArray(value)) return [...new Set(value.flatMap(normalizedKeys))];
+    const text = normalize(value).toUpperCase();
+    if (/^(TRUE|T|正确|对|是)$/.test(text)) return ["TRUE"];
+    if (/^(FALSE|F|错误|错|否)$/.test(text)) return ["FALSE"];
     return [...new Set(text.match(/[A-Z]/g) || [])];
   };
 
+  const setNativeValue = (field, value) => {
+    if (field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement) {
+      const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(field, String(value));
+    } else {
+      field.textContent = String(value);
+    }
+    field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: String(value) }));
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+
   orderedRoots.forEach((root, index) => {
-    const id = root.dataset.questionId || `q${index + 1}`;
-    const answer = answerMap.get(id);
+    const question = analyzeRoot(root, index);
+    const answer = answerMap.get(String(question.id)) || answers[index];
     if (!answer) return;
     const choice = answer.choice ?? answer.answer;
-    const typeText = root.querySelector(".item-type")?.innerText || "";
-    const textField = root.querySelector("textarea, input[type='text'], [contenteditable='true']");
 
-    if (/填空|简答|问答/.test(typeText) || textField) {
-      if (!textField || choice == null) return;
-      if (textField instanceof HTMLTextAreaElement || textField instanceof HTMLInputElement) {
-        const prototype = textField instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(textField, String(choice));
-      } else {
-        textField.textContent = String(choice);
-      }
-      textField.dispatchEvent(new Event("input", { bubbles: true }));
-      textField.dispatchEvent(new Event("change", { bubbles: true }));
+    if (question.type === "text") {
+      const fields = [...root.querySelectorAll(textFieldSelector)];
+      if (!fields.length || choice == null) return;
+      fields.forEach((field) => setNativeValue(field, choice));
       filled += 1;
-      firstFilled ||= root;
+      firstFilled ||= fields[0];
       return;
     }
 
-    const wantedKeys = normalizeKeys(choice);
-    if (!wantedKeys.length) return;
-    const isMultiple = /多选/.test(typeText) || Boolean(root.querySelector("input[type='checkbox']"));
-    let matched = false;
-    root.querySelectorAll("label.el-radio, label.el-checkbox").forEach((label) => {
-      const input = label.querySelector("input");
-      if (!input) return;
-      const key = String(input.value || label.dataset.optionKey || "").toUpperCase();
-      const shouldSelect = wantedKeys.includes(key);
-      if (shouldSelect) matched = true;
-      if (input.checked === shouldSelect || (!isMultiple && !shouldSelect)) return;
-      label.click();
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
+    const options = collectOptions(root);
+    if (!options.length) return;
+    const wantedKeys = normalizedKeys(choice);
+    const choiceText = normalize(choice).toLowerCase();
+    const selected = options.filter((option) => {
+      const optionKey = option.key.toUpperCase();
+      if (wantedKeys.includes(optionKey)) return true;
+      if (wantedKeys.includes("TRUE") && /^(TRUE|T|YES|1|正确|对|是)$/.test(optionKey)) return true;
+      if (wantedKeys.includes("FALSE") && /^(FALSE|F|NO|0|错误|错|否)$/.test(optionKey)) return true;
+      const optionText = option.text.toLowerCase();
+      return choiceText.length > 2 && (choiceText === optionText || choiceText.includes(optionText));
+    });
+    if (!selected.length) return;
+    const selectedSet = new Set(selected);
+
+    const select = root.querySelector("select");
+    if (select) {
+      const option = selected[0];
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(select, option.key);
+      select.dispatchEvent(new Event("input", { bubbles: true }));
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      filled += 1;
+      firstFilled ||= select;
+      return;
+    }
+
+    let applied = 0;
+    options.forEach((option) => {
+      const shouldSelect = selectedSet.has(option);
+      if (question.type !== "multiple" && !shouldSelect) return;
+      if (option.isCustom) {
+        const checked = option.wrapper.getAttribute("aria-checked") === "true" || option.wrapper.classList.contains("checked") || option.wrapper.classList.contains("selected");
+        if (checked !== shouldSelect) option.wrapper.click();
+        if (shouldSelect) applied += 1;
+        return;
+      }
+      if (option.input.checked === shouldSelect) {
+        if (shouldSelect) applied += 1;
+        return;
+      }
+      const target = option.wrapper || option.input;
+      target.click();
+      option.input.dispatchEvent(new Event("input", { bubbles: true }));
+      option.input.dispatchEvent(new Event("change", { bubbles: true }));
+      if (shouldSelect && option.input.checked) applied += 1;
     });
 
-    if (matched) {
-      filled += 1;
-      firstFilled ||= root;
-    }
+    filled += 1;
+    if (applied < selected.length) partial.push(question.id);
+    firstFilled ||= selected[0].wrapper || selected[0].input;
   });
 
   firstFilled?.scrollIntoView({ behavior: "smooth", block: "center" });
-  return { filled, missed: orderedRoots.length - filled };
+  return { filled, missed: Math.max(0, orderedRoots.length - filled), partial };
 }
 
 function clickQuizSubmitButton() {
   const buttons = [...document.querySelectorAll("button.tosubmit, button")];
   const submitButton = buttons.find((button) => {
-    const text = button.innerText.trim();
-    return text === "交卷" && button.getClientRects().length > 0 && !button.disabled;
+    const text = button.innerText.replace(/\s+/g, " ").trim();
+    const excluded = /登录|取消|返回|上一页|下一页|存储|保存|查看|取消交卷/i.test(text);
+    return /^(交卷|提交作业|提交答案|提交|Submit assignment|Submit answers|Submit)$/i.test(text) && !excluded && button.getClientRects().length > 0 && !button.disabled;
   });
   submitButton?.click();
   return Boolean(submitButton);
@@ -428,8 +600,8 @@ function confirmQuizSubmitDialog() {
     .filter((dialog) => dialog.getClientRects().length > 0 && !dialog.classList.contains("pswp"));
   for (const dialog of dialogs) {
     const confirmButton = [...dialog.querySelectorAll("button")].find((button) => {
-      const text = button.innerText.trim();
-      return /^(确定|确认交卷|提交)$/.test(text) && !button.disabled;
+      const text = button.innerText.replace(/\s+/g, " ").trim();
+      return /^(确定|确认|确认交卷|提交|Submit)$/i.test(text) && !button.disabled;
     });
     if (confirmButton) {
       confirmButton.click();

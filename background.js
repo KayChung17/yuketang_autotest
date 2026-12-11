@@ -131,6 +131,10 @@ async function answerBatch(payload) {
         }))
       : []
   }));
+  const page = {
+    title: String(payload?.page?.title || ""),
+    url: String(payload?.page?.url || "")
+  };
 
   const response = await requestChat({
     config,
@@ -139,9 +143,10 @@ async function answerBatch(payload) {
       {
         role: "system",
         content: [
-          "你是雨课堂课程的答题引擎。",
+          "你是网页课程和在线作业的答题引擎。",
           "逐题选择最符合题干和课程知识体系的答案，在每个 questions 数组中都返回全部题目。",
           "判断判断题时把题目陈述与事实核对，choice 使用选项 key。",
+          "结合页面标题、域名和题干判断课程语境，choice 只使用给定选项的 key。",
           "信息不足时降低 confidence，reason 保持简短。",
           "只输出合法 JSON，不使用 Markdown 代码块。",
           "格式：{\"answers\":[{\"id\":\"q1\",\"choice\":\"A\",\"confidence\":0.9,\"reason\":\"简要依据\"}]}。",
@@ -150,7 +155,7 @@ async function answerBatch(payload) {
       },
       {
         role: "user",
-        content: JSON.stringify({ questions: compactQuestions })
+        content: JSON.stringify({ page, questions: compactQuestions })
       }
     ]
   });

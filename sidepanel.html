@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>雨课堂 AI 学习助手</title>
+  <title>Yuketang AutoTest 通用答题助手</title>
   <link rel="stylesheet" href="sidepanel.css">
 </head>
 <body>
   <header class="app-header">
-    <div class="brand-mark">YT</div>
+    <div class="brand-mark">YTA</div>
     <div class="brand-copy">
-      <strong>AI 学习助手</strong>
+      <strong>Yuketang AutoTest</strong>
       <span id="connectionLabel">等待配置模型</span>
     </div>
     <button id="openSettingsButton" class="icon-button" type="button" title="打开设置" aria-label="打开设置">⚙</button>
@@ -36,11 +36,11 @@
         <div class="automation-heading">
           <div>
             <p class="eyebrow">QUIZ AUTOMATION</p>
-            <h2 id="automationTitle">当前答题页</h2>
+            <h2 id="automationTitle">当前网页答题</h2>
           </div>
           <span id="pageScanBadge" class="scan-badge">等待扫描</span>
         </div>
-        <p id="pageScanSummary" class="automation-summary">打开雨课堂答题页后，可扫描题目并自动填写答案。</p>
+        <p id="pageScanSummary" class="automation-summary">打开包含单选、多选或文本控件的网页后，可扫描题目并填写答案。雨课堂结构也已保留。</p>
         <div class="automation-actions">
           <button id="scanPageButton" class="secondary-button" type="button">扫描题目</button>
           <button id="autoAnswerButton" class="primary-button automation-primary" type="button">
