@@ -150,7 +150,7 @@ async function answerBatch(payload) {
           "信息不足时降低 confidence，reason 保持简短。",
           "只输出合法 JSON，不使用 Markdown 代码块。",
           "格式：{\"answers\":[{\"id\":\"q1\",\"choice\":\"A\",\"confidence\":0.9,\"reason\":\"简要依据\"}]}。",
-          "single 和 judge 各返回一个选项 key；multiple 返回选项 key 数组；text 返回字符串。"
+          "single 和 judge 各返回一个选项 key；multiple 的 choice 必须是选项 key 数组，即使只有一个答案；text 返回字符串。"
         ].join("\n")
       },
       {

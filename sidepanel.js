@@ -14,6 +14,7 @@ const state = {
   history: [],
   quizFrameId: null,
   quizQuestions: [],
+  quizAnswers: [],
   quizPage: { title: "", url: "" }
 };
 
@@ -28,6 +29,9 @@ const elements = {
   autoAnswerButton: document.querySelector("#autoAnswerButton"),
   autoSubmitCheckbox: document.querySelector("#autoSubmitCheckbox"),
   autoAnswerStatus: document.querySelector("#autoAnswerStatus"),
+  quizPreview: document.querySelector("#quizPreview"),
+  quizPreviewSummary: document.querySelector("#quizPreviewSummary"),
+  quizPreviewList: document.querySelector("#quizPreviewList"),
   questionInput: document.querySelector("#questionInput"),
   charCount: document.querySelector("#charCount"),
   selectionButton: document.querySelector("#selectionButton"),
@@ -141,7 +145,9 @@ async function refreshQuizPageStatus() {
   if (!isSupportedPage(tab)) {
     state.quizFrameId = null;
     state.quizQuestions = [];
+    state.quizAnswers = [];
     state.quizPage = { title: "", url: "" };
+    renderQuizPreview();
     elements.pageScanBadge.textContent = "未检测";
     elements.pageScanBadge.classList.remove("ready");
     elements.pageScanSummary.textContent = "请切换到包含答题控件的网页。";
@@ -156,7 +162,9 @@ async function scanQuizPage({ announce = false } = {}) {
   if (!isSupportedPage(tab) || !tab.id) {
     state.quizFrameId = null;
     state.quizQuestions = [];
+    state.quizAnswers = [];
     state.quizPage = { title: "", url: "" };
+    renderQuizPreview();
     elements.pageScanBadge.textContent = "未检测";
     elements.pageScanBadge.classList.remove("ready");
     elements.pageScanSummary.textContent = "请切换到包含答题控件的网页。";
@@ -184,10 +192,12 @@ async function scanQuizPage({ announce = false } = {}) {
     const match = matches[0];
     state.quizFrameId = match?.frameId ?? null;
     state.quizQuestions = match?.questions || [];
+    state.quizAnswers = [];
     state.quizPage = {
       title: tab.title || "",
       url: tab.url || ""
     };
+    renderQuizPreview();
 
     const count = state.quizQuestions.length;
     elements.pageScanBadge.textContent = count ? `${count} 题` : "0 题";
@@ -202,7 +212,9 @@ async function scanQuizPage({ announce = false } = {}) {
   } catch (error) {
     state.quizFrameId = null;
     state.quizQuestions = [];
+    state.quizAnswers = [];
     state.quizPage = { title: "", url: "" };
+    renderQuizPreview();
     elements.pageScanBadge.textContent = "扫描失败";
     elements.pageScanBadge.classList.remove("ready");
     elements.pageScanSummary.textContent = "请刷新答题页后重试。";
@@ -232,8 +244,13 @@ async function autoAnswerQuiz() {
   showStatus(elements.autoAnswerStatus, `正在请求模型答案，共 ${questions.length} 题…`, false);
 
   try {
-    const answers = await requestQuizAnswers(questions);
+    const answers = (await requestQuizAnswers(questions)).map((answer, index) => ({
+      ...answer,
+      id: String(answer.id || questions[index]?.id || `q${index + 1}`)
+    }));
     if (!answers.length) throw new Error("模型没有返回答案。");
+    state.quizAnswers = answers;
+    renderQuizPreview();
 
     showStatus(elements.autoAnswerStatus, `已收到 ${answers.length} 个答案，正在填写页面…`, false);
     const [injection] = await chrome.scripting.executeScript({
@@ -242,6 +259,7 @@ async function autoAnswerQuiz() {
       args: [{ action: "fill", answers }]
     });
     const result = injection?.result || { filled: 0, missed: questions.length };
+    applyQuizFillStatus(result);
     const missing = Math.max(0, questions.length - result.filled);
     const partialCount = Array.isArray(result.partial) ? result.partial.length : 0;
     showStatus(
@@ -287,6 +305,125 @@ function setAutoAnswerBusy(busy) {
   elements.autoAnswerButton.disabled = busy;
   elements.scanPageButton.disabled = busy;
   elements.autoAnswerButton.firstElementChild.textContent = busy ? "正在答题…" : "自动答题";
+}
+
+function renderQuizPreview() {
+  const questions = state.quizQuestions;
+  elements.quizPreview.classList.toggle("hidden", questions.length === 0);
+  elements.quizPreviewList.replaceChildren();
+  if (!questions.length) {
+    elements.quizPreviewSummary.textContent = "";
+    return;
+  }
+
+  const answered = state.quizAnswers.length;
+  elements.quizPreviewSummary.textContent = answered
+    ? `${questions.length} 道题 · ${answered} 个答案`
+    : `${questions.length} 道题 · 等待答案`;
+
+  const answerMap = new Map(state.quizAnswers.map((answer) => [String(answer.id), answer]));
+  questions.forEach((question, index) => {
+    const answer = answerMap.get(String(question.id)) || state.quizAnswers[index];
+    const choice = answer?.choice ?? answer?.answer;
+    const choiceParts = Array.isArray(choice) ? choice.map((item) => String(item)) : [String(choice ?? "")];
+    const selectedKeys = new Set(normalizePreviewKeys(choice));
+    const card = document.createElement("article");
+    card.className = "quiz-preview-card";
+
+    const meta = document.createElement("div");
+    meta.className = "quiz-preview-meta";
+    const number = document.createElement("span");
+    number.textContent = `第 ${index + 1} 题`;
+    const type = document.createElement("span");
+    type.className = "quiz-preview-type";
+    type.textContent = quizTypeLabel(question.type);
+    meta.append(number, type);
+
+    const stem = document.createElement("p");
+    stem.className = "quiz-preview-stem";
+    stem.textContent = question.stem || "未读取到题干";
+    card.append(meta, stem);
+
+    if (question.options?.length) {
+      const list = document.createElement("ul");
+      list.className = "quiz-option-list";
+      question.options.forEach((option) => {
+        const item = document.createElement("li");
+        const key = String(option.key || "").toUpperCase();
+        const optionText = String(option.text || "");
+        const chosen = selectedKeys.has(key) || choiceParts.some((part) => {
+          const value = part.trim().toLowerCase();
+          const optionValue = optionText.toLowerCase();
+          if (/^(true|t|正确|对|是)$/.test(value)) return /^(true|t|正确|对|是)$/i.test(optionValue) || /^(true|t|正确|对|是)$/i.test(key);
+          if (/^(false|f|错误|错|否)$/.test(value)) return /^(false|f|错误|错|否)$/i.test(optionValue) || /^(false|f|错误|错|否)$/i.test(key);
+          return value.length > 2 && (value === optionValue || value.includes(optionValue));
+        });
+        item.className = `quiz-option${chosen ? " selected" : ""}`;
+        item.textContent = `${option.key ? `${option.key}. ` : ""}${optionText}`;
+        list.append(item);
+      });
+      card.append(list);
+    }
+
+    const answerBox = document.createElement("div");
+    answerBox.className = `quiz-answer-box${answer ? "" : " pending"}`;
+    const answerLine = document.createElement("div");
+    answerLine.className = "quiz-answer-line";
+    const answerText = document.createElement("span");
+    answerText.className = "quiz-answer-choice";
+    answerText.textContent = answer ? `答案：${formatQuizChoice(choice)}` : "等待生成答案";
+    answerLine.append(answerText);
+    if (answer?.fillStatus) {
+      const fillState = document.createElement("span");
+      fillState.className = `quiz-fill-state ${answer.fillStatus}`;
+      fillState.textContent = { filled: "已填入", partial: "部分填入", missed: "未填入" }[answer.fillStatus];
+      answerLine.append(fillState);
+    }
+    answerBox.append(answerLine);
+
+    if (answer?.reason) {
+      const reason = document.createElement("div");
+      reason.textContent = `依据：${answer.reason}`;
+      answerBox.append(reason);
+    }
+    if (Number.isFinite(Number(answer?.confidence))) {
+      const confidence = document.createElement("div");
+      confidence.textContent = `置信度：${Math.round(Number(answer.confidence) * 100)}%`;
+      answerBox.append(confidence);
+    }
+    card.append(answerBox);
+    elements.quizPreviewList.append(card);
+  });
+}
+
+function applyQuizFillStatus(result) {
+  const filled = new Set((result.filledIds || []).map(String));
+  const partial = new Set((result.partial || []).map(String));
+  const missed = new Set((result.missedIds || []).map(String));
+  state.quizAnswers = state.quizAnswers.map((answer) => ({
+    ...answer,
+    fillStatus: partial.has(String(answer.id)) ? "partial" : filled.has(String(answer.id)) ? "filled" : missed.has(String(answer.id)) ? "missed" : answer.fillStatus || "missed"
+  }));
+  renderQuizPreview();
+}
+
+function normalizePreviewKeys(value) {
+  if (Array.isArray(value)) return [...new Set(value.flatMap(normalizePreviewKeys))];
+  const text = String(value ?? "").toUpperCase();
+  if (/^(TRUE|T|正确|对|是)$/.test(text)) return ["TRUE"];
+  if (/^(FALSE|F|错误|错|否)$/.test(text)) return ["FALSE"];
+  return [...new Set(text.match(/[A-Z]/g) || [])];
+}
+
+function formatQuizChoice(value) {
+  if (Array.isArray(value)) return value.map((item) => String(item)).join("、");
+  if (value == null || value === "") return "未返回";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function quizTypeLabel(type) {
+  return { single: "单选", multiple: "多选", judge: "判断", text: "文本题" }[type] || "题目";
 }
 
 async function submitQuizPage(tabId, frameId) {
@@ -492,6 +629,8 @@ function quizPageAutomation(payload) {
   let filled = 0;
   let firstFilled = null;
   const partial = [];
+  const filledIds = [];
+  const missedIds = [];
 
   const normalizedKeys = (value) => {
     if (Array.isArray(value)) return [...new Set(value.flatMap(normalizedKeys))];
@@ -515,20 +654,30 @@ function quizPageAutomation(payload) {
   orderedRoots.forEach((root, index) => {
     const question = analyzeRoot(root, index);
     const answer = answerMap.get(String(question.id)) || answers[index];
-    if (!answer) return;
+    if (!answer) {
+      missedIds.push(question.id);
+      return;
+    }
     const choice = answer.choice ?? answer.answer;
 
     if (question.type === "text") {
       const fields = [...root.querySelectorAll(textFieldSelector)];
-      if (!fields.length || choice == null) return;
+      if (!fields.length || choice == null) {
+        missedIds.push(question.id);
+        return;
+      }
       fields.forEach((field) => setNativeValue(field, choice));
       filled += 1;
+      filledIds.push(question.id);
       firstFilled ||= fields[0];
       return;
     }
 
     const options = collectOptions(root);
-    if (!options.length) return;
+    if (!options.length) {
+      missedIds.push(question.id);
+      return;
+    }
     const wantedKeys = normalizedKeys(choice);
     const choiceText = normalize(choice).toLowerCase();
     const selected = options.filter((option) => {
@@ -537,9 +686,14 @@ function quizPageAutomation(payload) {
       if (wantedKeys.includes("TRUE") && /^(TRUE|T|YES|1|正确|对|是)$/.test(optionKey)) return true;
       if (wantedKeys.includes("FALSE") && /^(FALSE|F|NO|0|错误|错|否)$/.test(optionKey)) return true;
       const optionText = option.text.toLowerCase();
+      if (wantedKeys.includes("TRUE") && (/^(TRUE|T|YES|1|正确|对|是)$/.test(optionKey) || /^(TRUE|T|YES|1|正确|对|是)$/.test(optionText))) return true;
+      if (wantedKeys.includes("FALSE") && (/^(FALSE|F|NO|0|错误|错|否)$/.test(optionKey) || /^(FALSE|F|NO|0|错误|错|否)$/.test(optionText))) return true;
       return choiceText.length > 2 && (choiceText === optionText || choiceText.includes(optionText));
     });
-    if (!selected.length) return;
+    if (!selected.length) {
+      missedIds.push(question.id);
+      return;
+    }
     const selectedSet = new Set(selected);
 
     const select = root.querySelector("select");
@@ -550,6 +704,7 @@ function quizPageAutomation(payload) {
       select.dispatchEvent(new Event("input", { bubbles: true }));
       select.dispatchEvent(new Event("change", { bubbles: true }));
       filled += 1;
+      filledIds.push(question.id);
       firstFilled ||= select;
       return;
     }
@@ -570,18 +725,26 @@ function quizPageAutomation(payload) {
       }
       const target = option.wrapper || option.input;
       target.click();
+      if (option.input.checked !== shouldSelect) option.input.checked = shouldSelect;
       option.input.dispatchEvent(new Event("input", { bubbles: true }));
       option.input.dispatchEvent(new Event("change", { bubbles: true }));
       if (shouldSelect && option.input.checked) applied += 1;
     });
 
     filled += 1;
+    filledIds.push(question.id);
     if (applied < selected.length) partial.push(question.id);
     firstFilled ||= selected[0].wrapper || selected[0].input;
   });
 
   firstFilled?.scrollIntoView({ behavior: "smooth", block: "center" });
-  return { filled, missed: Math.max(0, orderedRoots.length - filled), partial };
+  return {
+    filled,
+    missed: Math.max(0, orderedRoots.length - filled),
+    partial,
+    filledIds,
+    missedIds
+  };
 }
 
 function clickQuizSubmitButton() {
